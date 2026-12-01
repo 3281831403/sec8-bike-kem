@@ -34,11 +34,19 @@ def _h(data):
 
 
 def _r_bytes(r):
-    return r // 8
+    return (r + 7) // 8
 
 
 def _mask(r):
     return (1 << r) - 1
+
+
+def _canonical(packed, r):
+    """Padding bits beyond r in the last packed byte must all be zero."""
+    spare = len(packed) * 8 - r
+    if spare and (packed[-1] >> (8 - spare)):
+        return False
+    return True
 
 
 def _rot(value, shift, r):
@@ -58,7 +66,7 @@ def parameters(name=DEFAULT_SET):
         "t": entry["t"],
         "dv": entry["dv"],
         "max_iter": entry["max_iter"],
-        "threshold": entry["dv"] // 2,
+        "threshold": (entry["dv"] + 1) // 2,
         "r_bytes": packed,
         "h_bytes": packed,
         "ct_len": packed + SALT_LEN,
@@ -85,8 +93,11 @@ def weight(vector, name=DEFAULT_SET):
     raw = bytes(vector)
     if len(raw) != table["r_bytes"]:
         raise ValueError(ERROR)
+    spare = table["spare_bits"]
     total = 0
-    for byte in raw:
+    for index, byte in enumerate(raw):
+        if index == len(raw) - 1 and spare:
+            byte &= (1 << (8 - spare)) - 1
         total += bin(byte).count("1")
     return total
 
@@ -97,11 +108,14 @@ def decode_public_key(pk):
     for name in SETS:
         table = parameters(name)
         if len(data) == SEED_LEN + table["h_bytes"]:
+            vector = data[SEED_LEN:]
+            if not _canonical(vector, table["r"]):
+                raise ValueError(ERROR)
             return {
                 "name": name,
                 "r": table["r"],
                 "seed": data[:SEED_LEN],
-                "h": data[SEED_LEN:],
+                "h": vector,
             }
     raise ValueError(ERROR)
 
@@ -133,7 +147,7 @@ def syndrome(public_key, error):
 def _counters(h, s, r):
     counts = []
     for position in range(r):
-        counts.append(bin(s & _rot(h, r - position, r)).count("1"))
+        counts.append(bin(s & _rot(h, position, r)).count("1"))
     return counts
 
 
@@ -153,7 +167,7 @@ def bitflip_step(public_key, syndrome_bytes, error, name=None):
     flipped = []
     residual = s
     for position, count in enumerate(_counters(h, s, r)):
-        if count >= threshold:
+        if count > threshold:
             flipped.append(position)
             current ^= 1 << position
             residual ^= _rot(h, position, r)
@@ -173,7 +187,7 @@ def decode_trace(public_key, syndrome_bytes, name=None):
     s = bytes(syndrome_bytes)
     rounds = []
     converged = False
-    for _ in range(table["max_iter"] + 1):
+    for _ in range(table["max_iter"]):
         step = bitflip_step(public_key, s, current, table["name"])
         current = step["error"]
         s = step["syndrome"]
@@ -201,11 +215,16 @@ def encapsulate(public_key, error, salt=None):
     """Build the ciphertext and the shared secret for a given error vector."""
     decoded = decode_public_key(public_key)
     table = parameters(decoded["name"])
-    if len(bytes(error)) != table["r_bytes"]:
+    error_bytes = bytes(error)
+    if len(error_bytes) != table["r_bytes"]:
         raise ValueError(ERROR)
-    s = syndrome(public_key, error)
+    if not _canonical(error_bytes, table["r"]):
+        raise ValueError(ERROR)
+    if weight(error_bytes, decoded["name"]) != table["t"]:
+        raise ValueError(ERROR)
+    s = syndrome(public_key, error_bytes)
     if salt is None:
-        salt_bytes = _xof(b"bike-salt", s + bytes(error), SALT_LEN)
+        salt_bytes = _xof(b"bike-salt", s + error_bytes, SALT_LEN)
     else:
         salt_bytes = bytes(salt)
     if len(salt_bytes) != SALT_LEN:
@@ -213,7 +232,7 @@ def encapsulate(public_key, error, salt=None):
     return {
         "name": decoded["name"],
         "ciphertext": s + salt_bytes,
-        "shared_secret": _h(b"bike-ss|" + s + bytes(error) + salt_bytes),
+        "shared_secret": _h(b"bike-ss|" + s + error_bytes + salt_bytes),
         "state": "encapsulated",
     }
 
@@ -222,7 +241,7 @@ def decode_ciphertext(ciphertext, name=DEFAULT_SET):
     """Split a ciphertext into its syndrome and its salt."""
     table = parameters(name)
     data = bytes(ciphertext)
-    if len(data) < table["ct_len"]:
+    if len(data) != table["ct_len"]:
         raise ValueError(ERROR)
     return {
         "name": name,
@@ -255,7 +274,7 @@ def open_kem_session(public_key, ciphertext, policy="strict"):
     result["name"] = decoded["name"]
     result["stage"] = "shape"
     data = bytes(ciphertext)
-    if len(data) < table["ct_len"]:
+    if len(data) != table["ct_len"]:
         result["reason"] = "malformed_ciphertext"
         result["stages"] = stages[:2]
         return result
@@ -266,19 +285,28 @@ def open_kem_session(public_key, ciphertext, policy="strict"):
         result["reason"] = "malformed_ciphertext"
         result["stages"] = stages[:3]
         return result
+    if not _canonical(syndrome_bytes, table["r"]):
+        result["reason"] = "non_canonical_vector"
+        result["stages"] = stages[:3]
+        return result
     trace = decode_trace(public_key, syndrome_bytes)
     result["rounds"] = trace["iterations"]
     result["stage"] = "decode"
     if not trace["converged"]:
-        result["state"] = "implicit_rejected"
         result["stage"] = "verify"
         result["reason"] = "decode_failure"
+        if policy == "reject":
+            result["stages"] = stages[:5]
+            return result
+        result["state"] = "implicit_rejected"
         result["implicit"] = True
-        result["shared_secret"] = bytes(32)
+        result["shared_secret"] = _h(
+            b"bike-implicit|" + decoded["seed"] + data
+        )
         result["stages"] = stages
         return result
     result["stage"] = "verify"
-    if trace["weight"] > table["t"]:
+    if trace["weight"] != table["t"]:
         result["reason"] = "bad_weight"
         result["stages"] = stages[:5]
         return result
